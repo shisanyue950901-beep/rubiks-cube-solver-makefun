@@ -8,7 +8,7 @@
 //   solve(cube, {maxLength, nodes, first})           {moves, nodes}: the shortest solution it found within maxLength
 //                                                    moves and `nodes` search nodes; with `first`, the first one
 
-import { BASIC, Cube } from './cube.mjs';
+import { BASIC, Cube, rotate } from './cube.mjs';
 import { readFileSync } from 'node:fs';
 import { brotliDecompressSync } from 'node:zlib';
 
@@ -202,6 +202,138 @@ const NEXT1 = Array.from({ length: 7 }, (_, last) => {
 const NEXT2 = Array.from({ length: 7 }, (_, last) => Int8Array.from(MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && ((m / 3) | 0) !== last - 3))));
 
 const T = {};
+// Generate exact subgroup membership up to this depth at startup.
+const GROUP_LIMIT = 8;
+function buildGroup() {
+  // 16 symmetries preserve the U/D axis and the phase-two subgroup.
+  const nSym = 16;
+  const maps = Array.from({ length: nSym }, (_, s) => {
+    const perm = s & 8 ? [0,2,1,3,5,4] : [0,1,2,3,4,5];
+    return perm.map(f => s & (1 << (f % 3)) ? (f + 3) % 6 : f);
+  });
+  const twistSym = new Uint16Array(N_TWIST * nSym);
+  const flipSym = new Uint16Array(N_FLIP * nSym);
+  const sliceSym = new Uint16Array(N_SLICE1 * nSym);
+  const flipShift = new Uint16Array(N_SLICE1 * nSym);
+  for (let s = 0; s < nSym; s++) {
+    const map = maps[s], cube = new Cube();
+    for (let t = 0; t < N_TWIST; t++) {
+      COORD.twist.set(cube, t);
+      twistSym[t * nSym + s] = COORD.twist.get(rotate(cube, map));
+    }
+    cube.co.fill(0);
+    for (let f = 0; f < N_FLIP; f++) {
+      COORD.flip.set(cube, f);
+      flipSym[f * nSym + s] = COORD.flip.get(rotate(cube, map));
+    }
+    cube.eo.fill(0);
+    for (let slice = 0; slice < N_SLICE1; slice++) {
+      COORD.FRtoBR.set(cube, slice * 24);
+      let nonSlice = 0;
+      for (let p = 0; p < 12; p++) if (cube.ep[p] < 0) cube.ep[p] = nonSlice++;
+      const rotated = rotate(cube, map);
+      sliceSym[slice * nSym + s] = (COORD.FRtoBR.get(rotated) / 24) | 0;
+      flipShift[slice * nSym + s] = COORD.flip.get(rotated);
+    }
+  }
+  // A canonical pair stores its twist-row offset and one mapping in the low four bits.
+  // Track all mappings tied for the minimum so the BFS also handles stabilizers.
+  const group = new Uint32Array(N_FLIP * N_SLICE1);
+  const mask = new Uint16Array(group.length);
+  const pairs = [];
+  for (let f = 0; f < N_FLIP; f++) for (let sl = 0; sl < N_SLICE1; sl++) {
+    const q = f * N_SLICE1 + sl;
+    let best = q, first = 0, ties = 1;
+    for (let j = 1; j < nSym; j++) {
+      const other = (flipSym[f * nSym + j] ^ flipShift[sl * nSym + j]) * N_SLICE1 + sliceSym[sl * nSym + j];
+      if (other < best) {
+        best = other;
+        first = j;
+        ties = 1 << j;
+      } else if (other === best) ties |= 1 << j;
+    }
+    if (best === q) {
+      group[q] = pairs.length * N_TWIST * nSym;
+      pairs.push(q);
+    } else group[q] = group[best] + first;
+    mask[q] = ties;
+  }
+  const transition = new Uint32Array(pairs.length * 18);
+  const transitionMask = new Uint16Array(transition.length);
+  for (let i = 0; i < pairs.length; i++) {
+    const q = pairs[i], f = (q / N_SLICE1) | 0, sl = q % N_SLICE1;
+    for (let m = 0; m < 18; m++) {
+      const next = T.flip[f * 18 + m] * N_SLICE1 + T.slice[sl * 18 + m];
+      transition[i * 18 + m] = group[next];
+      transitionMask[i * 18 + m] = mask[next];
+    }
+  }
+  const seen = new Uint32Array(Math.ceil(pairs.length * N_TWIST / 32));
+  
+  const layers = [];
+  const layerMasks = [];
+  // Collisions only make a nonmember look reachable, so the lower bound stays valid.
+  function compact(bits, exponent) {
+    const mask = (1 << exponent) - 1;
+    const filtered = new Uint32Array((mask + 1) >>> 5);
+    for (let w = 0; w < bits.length; w++) {
+      let word = bits[w];
+      while (word) {
+        const bit = word & -word;
+        word ^= bit;
+        const coord = (w << 5) + 31 - Math.clz32(bit);
+        const h = (coord ^ (coord >>> 15)) & mask;
+        filtered[h >>> 5] |= 1 << (h & 31);
+      }
+    }
+    return [filtered, mask];
+  }
+
+  seen[0] = 1;
+  let frontier = [Uint32Array.of(0)];
+  for (let depth = 1; depth <= GROUP_LIMIT; depth++) {
+    const blocks = [];
+    let nextCount = 0;
+    let block;
+    for (const tile of frontier) for (const p of tile) {
+      const row = ((p / N_TWIST) | 0) * 18;
+      const tr = (p % N_TWIST) * 18;
+      for (let m = 0; m < 18; m++) {
+        const val = transition[row + m], offset = val >>> 4;
+        const t = T.twist[tr + m] * nSym;
+        let symMask = transitionMask[row + m];
+        while (symMask) {
+          const bit = symMask & -symMask;
+          symMask ^= bit;
+          const sym = 31 - Math.clz32(bit);
+          const next = offset + twistSym[t + sym];
+          const word = next >>> 5;
+          const flag = 1 << (next & 31);
+          if (seen[word] & flag) continue;
+          seen[word] |= flag;
+          if (depth === GROUP_LIMIT) continue;
+          const n = nextCount++ & 65535;
+          if (n === 0) {
+            block = new Uint32Array(65536);
+            blocks.push(block);
+          }
+          block[n] = next;
+        }
+      }
+    }
+    
+    if (depth === 6 || depth === 7) {
+      [layers[depth], layerMasks[depth]] = compact(seen, depth === 6 ? 21 : 24);
+    } else if (depth >= 8) layers[depth] = depth === GROUP_LIMIT ? seen : seen.slice();
+    if (blocks.length && (nextCount & 65535)) blocks[blocks.length - 1] = block.subarray(0, nextCount & 65535);
+    frontier = blocks;
+  }
+  T.group = group;
+  T.fullLayers = layers;
+  T.layerMasks = layerMasks;
+  T.twistSym = twistSym;
+}
+
 export const tableData = () => T;
 
 function moveTable(corners, coord, size) {
@@ -301,6 +433,7 @@ export function initTables(generate = false) {
       T.twistFlip[index] = canonical === index ? blob[cursor++] : T.twistFlip[canonical];
     }
     if (cursor !== blob.length) throw new Error('Invalid symmetry table');
+    buildGroup();
     T.ready = true;
     return;
   }
@@ -343,7 +476,7 @@ export function initTables(generate = false) {
  * cubejs's solve does); otherwise it goes on for shorter ones until `nodes` are spent. {moves, nodes}; moves null when
  * none fits maxLength.
  */
-export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, maxPhase2 = 10 } = {}) {
+export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, maxPhase2 = 10, widePruning = false, stopLength = 0 } = {}) {
   initTables();
   const flip0 = COORD.flip.get(cube);
   const twist0 = COORD.twist.get(cube);
@@ -407,13 +540,27 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, m
       if (phase2(d1, d2, urtodf, urftodlf, frtobr, parity, last)) {
         best = Array.from(path.subarray(0, d1 + d2));
         bestLen = d1 + d2;
-        if (first) stop = true;
+        if (first || best.length <= stopLength) stop = true;
         return;
       }
       if (stop) return;
     }
   }
 
+
+  const group = T.group, twistSym = T.twistSym, layers = T.fullLayers, layerMasks = T.layerMasks;
+  function jointBound(f, t, s, d) {
+    const code = group[f * N_SLICE1 + s];
+    const i = (code >>> 4) + twistSym[t * 16 + (code & 15)];
+    const h = i ^ (i >>> 15);
+    const first = d < 8 ? h & layerMasks[d] : i;
+    if (layers[d][first >>> 5] & (1 << (first & 31))) return d;
+    if (d < GROUP_LIMIT) {
+      const next = d === 6 ? h & layerMasks[7] : i;
+      if (!(layers[d + 1][next >>> 5] & (1 << (next & 31)))) return d + 2;
+    }
+    return d + 1;
+  }
   function phase1(depth, togo, flip, twist, slice, last) {
     phase1Nodes++;
     if (togo === 0) {
@@ -427,9 +574,13 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, m
       if (++spent > nodes) { stop = true; return; }
       const m = next[k];
       const f = T.flip[flipRow + m], t = T.twist[twistRow + m], s = T.slice[sliceRow + m];
-      let h = T.sliceTwist[N_SLICE1 * t + s];
-      if (h <= remaining) h = T.sliceFlip[N_SLICE1 * f + s];
-      if (h <= remaining) h = T.twistFlip[t * N_FLIP + f];
+      let h = remaining >= 7 && remaining <= GROUP_LIMIT ? jointBound(f, t, s, remaining) : 0;
+      if (remaining !== GROUP_LIMIT && h <= remaining) {
+        h = T.sliceTwist[N_SLICE1 * t + s];
+        if (h <= remaining) h = T.sliceFlip[N_SLICE1 * f + s];
+        if (h <= remaining) h = T.twistFlip[t * N_FLIP + f];
+      }
+      if (widePruning && remaining === 6 && h <= remaining) h = jointBound(f, t, s, remaining);
       if (h > remaining) {
         // All three powers of a face are mutual neighbours in the move graph.
         if (h > togo) k += 2 - m % 3;
