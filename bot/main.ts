@@ -19,7 +19,7 @@ function simplify(moves) {
   return moves;
 }
 
-const SET_BUDGET = 183_000_000;
+const SET_BUDGET = 250_000_000;
 const PRIMARY_BUDGET = 3_000_000;
 const PRE_MOVES = [3, 5, 6, 8, 12, 14, 15, 17];
 const ROTATIONS = [[0,1,2,3,4,5], [1,2,0,4,5,3], [2,0,1,5,3,4]];
