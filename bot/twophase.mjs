@@ -1,15 +1,16 @@
 // make.fun's two-phase solver for rubiks-cube-solver-01: Herbert Kociemba's algorithm as cubejs 1.3.2 implements it
 // (src/solve.coffee: its coordinates, move tables, pruning tables and move restrictions; MIT, "Copyright (c)
 // 2013-2017 Petri Lehtinen <petri@digip.org>", "Copyright (c) 2018 Ludovic Fernandez"), ported to an ES module on
-// typed arrays. This entry adds joint twist/flip and corner/edge-combination bounds, compressed pruning data,
-// early child pruning and a bounded improvement driver. Deterministic: it counts candidate moves, never the clock.
+// typed arrays, with one change of driver: solve() keeps searching after its first solution for shorter ones, as
+// Kociemba's own Cube Explorer does, until a node budget is spent. Deterministic: it counts nodes, never the clock.
 //
-//   initTables()                                     loads pruning data and builds transition tables once
+//   initTables()                                     builds move tables and loads compact pruning tables
 //   solve(cube, {maxLength, nodes, first})           {moves, nodes}: the shortest solution it found within maxLength
 //                                                    moves and `nodes` search nodes; with `first`, the first one
 
 import { BASIC, Cube } from './cube.mjs';
-import { loadDistances, loadTwistFlip } from './tables.mjs';
+import { readFileSync } from 'node:fs';
+import { brotliDecompressSync } from 'node:zlib';
 
 // ---------------------------------------------------------------- coordinates (cubejs's Include)
 
@@ -119,7 +120,7 @@ function permutationIndex(corners, start, end, fromEnd = false) {
   };
 }
 
-const COORD = {
+export const COORD = {
   twist: {
     set(cube, twist) {
       let parity = 0;
@@ -200,10 +201,11 @@ const NEXT1 = Array.from({ length: 7 }, (_, last) => {
 });
 const NEXT2 = Array.from({ length: 7 }, (_, last) => Int8Array.from(MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && ((m / 3) | 0) !== last - 3))));
 
-export const T = {};
+const T = {};
+export const tableData = () => T;
 
 function moveTable(corners, coord, size) {
-  const table = coord === 'URtoDF' ? new Uint32Array(size * 18) : new Uint16Array(size * 18);
+  const table = coord === 'URtoDF' ? new Int32Array(size * 18) : new Uint16Array(size * 18);
   const cube = new Cube();
   const apply = corners ? 'cornerMultiply' : 'edgeMultiply';
   for (let i = 0; i < size; i++) {
@@ -239,19 +241,17 @@ function pruningTable(size, moves, next) {
 }
 
 /** Builds every table once. */
-export function initTables() {
+export function initTables(generate = false) {
   if (T.ready) return;
   T.twist = moveTable(true, 'twist', N_TWIST);
   T.flip = moveTable(false, 'flip', N_FLIP);
   T.FRtoBR = moveTable(false, 'FRtoBR', N_FRtoBR);
+  T.slice = new Uint16Array(N_SLICE1 * 18);
+  for (let s = 0; s < N_SLICE1; s++) for (let m = 0; m < 18; m++) T.slice[s * 18 + m] = (T.FRtoBR[s * 24 * 18 + m] / 24) | 0;
   T.URFtoDLF = moveTable(true, 'URFtoDLF', N_URFtoDLF);
   T.URtoDF = moveTable(false, 'URtoDF', N_URtoDF);
   T.URtoUL = moveTable(false, 'URtoUL', N_URtoUL);
   T.UBtoDF = moveTable(false, 'UBtoDF', N_UBtoDF);
-  T.slice = new Uint16Array(N_SLICE1 * 18);
-  for (let i = 0; i < N_SLICE1; i++) for (let m = 0; m < 18; m++) {
-    T.slice[i * 18 + m] = (T.FRtoBR[i * 24 * 18 + m] / 24) | 0;
-  }
   T.merge = new Int32Array(336 * 336);
   const a = new Cube();
   const b = new Cube();
@@ -272,9 +272,54 @@ export function initTables() {
       T.merge[x * 336 + y] = v === -1 ? -1 : COORD.URtoDF.get(b);
     }
   }
-  T.sliceTwist = loadDistances('slice-twist', N_SLICE1 * N_TWIST);
-  T.sliceFlip = loadDistances('slice-flip', N_SLICE1 * N_FLIP);
-  T.twistFlip = loadTwistFlip();
+  if (!generate) {
+    const load = name => brotliDecompressSync(readFileSync(new URL(`./data/${name}.br`, import.meta.url)));
+    for (const [name, size] of [
+      ['sliceTwist', N_SLICE1 * N_TWIST], ['sliceFlip', N_SLICE1 * N_FLIP],
+      ['sliceURFtoDLFParity', N_SLICE2 * N_URFtoDLF * N_PARITY],
+      ['sliceURtoDFParity', N_SLICE2 * N_URtoDF * N_PARITY],
+    ]) {
+      T[name] = load(name);
+      if (T[name].length !== size) throw new Error(`Invalid ${name} table`);
+    }
+    // Coordinate orbits under independently exchanging each pair of opposite faces.
+    // Every representative is the smallest index in its orbit, so it is decoded first.
+    const blob = load('twistFlip-symmetry');
+    const mapsLength = (N_TWIST + N_FLIP) * 8;
+    const maps = new Uint16Array(mapsLength);
+    for (let i = 0; i < mapsLength; i++) maps[i] = blob.readUInt16LE(i * 2);
+    const flipOffset = N_TWIST * 8;
+    let cursor = mapsLength * 2;
+    T.twistFlip = new Uint8Array(N_TWIST * N_FLIP);
+    for (let t = 0; t < N_TWIST; t++) for (let f = 0; f < N_FLIP; f++) {
+      const index = t * N_FLIP + f;
+      let canonical = index;
+      for (let s = 1; s < 8; s++) {
+        const other = maps[t * 8 + s] * N_FLIP + maps[flipOffset + f * 8 + s];
+        if (other < canonical) canonical = other;
+      }
+      T.twistFlip[index] = canonical === index ? blob[cursor++] : T.twistFlip[canonical];
+    }
+    if (cursor !== blob.length) throw new Error('Invalid symmetry table');
+    T.ready = true;
+    return;
+  }
+  const all = Array.from({ length: 18 }, (_, m) => m);
+  T.sliceTwist = pruningTable(N_SLICE1 * N_TWIST, all, (i, m) => {
+    const slice = i % N_SLICE1;
+    const twist = (i / N_SLICE1) | 0;
+    return T.twist[twist * 18 + m] * N_SLICE1 + T.slice[slice * 18 + m];
+  });
+  T.sliceFlip = pruningTable(N_SLICE1 * N_FLIP, all, (i, m) => {
+    const slice = i % N_SLICE1;
+    const flip = (i / N_SLICE1) | 0;
+    return T.flip[flip * 18 + m] * N_SLICE1 + T.slice[slice * 18 + m];
+  });
+  T.twistFlip = pruningTable(N_TWIST * N_FLIP, all, (i, m) => {
+    const flip = i % N_FLIP;
+    const twist = (i / N_FLIP) | 0;
+    return T.twist[twist * 18 + m] * N_FLIP + T.flip[flip * 18 + m];
+  });
   T.sliceURFtoDLFParity = pruningTable(N_SLICE2 * N_URFtoDLF * N_PARITY, MOVES2, (i, m) => {
     const parity = i % 2;
     const slice = ((i / 2) | 0) % N_SLICE2;
@@ -287,24 +332,6 @@ export function initTables() {
     const c = ((i / 2 / N_SLICE2) | 0);
     return (T.URtoDF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
   });
-  const masks = [];
-  const maskIndex = new Uint8Array(256);
-  for (let mask = 0; mask < 256; mask++) {
-    let bits = 0;
-    for (let i = 0; i < 8; i++) bits += (mask >> i) & 1;
-    if (bits === 4) { maskIndex[mask] = masks.length; masks.push(mask); }
-  }
-  const combination = cube => {
-    let mask = 0;
-    for (let i = 0; i < 8; i++) if (cube.ep[i] >= 0 && cube.ep[i] < 4) mask |= 1 << i;
-    return maskIndex[mask];
-  };
-  T.combByEp = new Uint8Array(N_URtoDF);
-  for (let e = 0; e < N_URtoDF; e++) {
-    const cube = COORD.URtoDF.set(new Cube(), e);
-    T.combByEp[e] = combination(cube);
-  }
-  T.cornerComb = loadDistances('corner-comb', N_URFtoDLF * 2 * 70);
   T.ready = true;
 }
 
@@ -316,7 +343,7 @@ export function initTables() {
  * cubejs's solve does); otherwise it goes on for shorter ones until `nodes` are spent. {moves, nodes}; moves null when
  * none fits maxLength.
  */
-export function solve(cube, { maxLength = 22, nodes = 2000000, first = false, maxPhase2 = 10 } = {}) {
+export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, maxPhase2 = 10 } = {}) {
   initTables();
   const flip0 = COORD.flip.get(cube);
   const twist0 = COORD.twist.get(cube);
@@ -331,35 +358,35 @@ export function solve(cube, { maxLength = 22, nodes = 2000000, first = false, ma
   let best = null;
   let bestLen = maxLength + 1;
   let spent = 0;
+  let phase1Nodes = 0;
+  let phase2Nodes = 0;
+  let candidates = 0;
   let stop = false;
 
   const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE1 * flip + slice], T.sliceTwist[N_SLICE1 * twist + slice], T.twistFlip[twist * N_FLIP + flip]);
   const dist2 = (urtodf, urftodlf, frtobr, parity) =>
-    Math.max(T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity], T.cornerComb[(urftodlf * 2 + parity) * 70 + T.combByEp[urtodf]]);
+    Math.max(T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity]);
 
   function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
-    if (togo === 0) return true;
+    phase2Nodes++;
+    if (++spent > nodes) {
+      stop = true;
+      return false;
+    }
+    if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
+    if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
     const next = NEXT2[last];
     for (let k = 0; k < next.length; k++) {
-      if (++spent > nodes) { stop = true; return false; }
       const m = next[k];
-      const e = T.URtoDF[urtodf * 18 + m];
-      const c = T.URFtoDLF[urftodlf * 18 + m];
-      const s = T.FRtoBR[frtobr * 18 + m];
-      const p = PARITY_MOVE[parity][m];
-      const h = dist2(e, c, s, p);
-      if (h >= togo) {
-        if (h > togo) while (k + 1 < next.length && ((next[k + 1] / 3) | 0) === ((m / 3) | 0)) k++;
-        continue;
-      }
       path[depth] = m;
-      if (phase2(depth + 1, togo - 1, e, c, s, p, (m / 3) | 0)) return true;
+      if (phase2(depth + 1, togo - 1, T.URtoDF[urtodf * 18 + m], T.URFtoDLF[urftodlf * 18 + m], T.FRtoBR[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
       if (stop) return false;
     }
     return false;
   }
 
   function startPhase2(d1) {
+    candidates++;
     let urftodlf = urftodlf0;
     let frtobr = frtobr0;
     let parity = parity0;
@@ -376,7 +403,7 @@ export function solve(cube, { maxLength = 22, nodes = 2000000, first = false, ma
     const urtodf = T.merge[urtoul * 336 + ubtodf];
     const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
     const d2min = dist2(urtodf, urftodlf, frtobr, parity);
-    for (let d2 = d2min; d1 + d2 < bestLen && (first || d2 <= maxPhase2); d2++) {
+    for (let d2 = d2min; d2 <= maxPhase2 && d1 + d2 < bestLen; d2++) {
       if (phase2(d1, d2, urtodf, urftodlf, frtobr, parity, last)) {
         best = Array.from(path.subarray(0, d1 + d2));
         bestLen = d1 + d2;
@@ -388,28 +415,32 @@ export function solve(cube, { maxLength = 22, nodes = 2000000, first = false, ma
   }
 
   function phase1(depth, togo, flip, twist, slice, last) {
+    phase1Nodes++;
     if (togo === 0) {
       if (depth === 0 || !IN_MOVES2[path[depth - 1]]) startPhase2(depth);
       return;
     }
     const next = NEXT1[last];
+    const flipRow = flip * 18, twistRow = twist * 18, sliceRow = slice * 18;
+    const remaining = togo - 1;
     for (let k = 0; k < next.length; k++) {
       if (++spent > nodes) { stop = true; return; }
       const m = next[k];
-      const f = T.flip[flip * 18 + m];
-      const t = T.twist[twist * 18 + m];
-      const s = T.slice[slice * 18 + m];
-      const h = dist1(f, t, s);
-      if (h >= togo) {
+      const f = T.flip[flipRow + m], t = T.twist[twistRow + m], s = T.slice[sliceRow + m];
+      let h = T.sliceTwist[N_SLICE1 * t + s];
+      if (h <= remaining) h = T.sliceFlip[N_SLICE1 * f + s];
+      if (h <= remaining) h = T.twistFlip[t * N_FLIP + f];
+      if (h > remaining) {
+        // All three powers of a face are mutual neighbours in the move graph.
         if (h > togo) k += 2 - m % 3;
         continue;
       }
       path[depth] = m;
-      phase1(depth + 1, togo - 1, f, t, s, (m / 3) | 0);
+      phase1(depth + 1, remaining, f, t, s, (m / 3) | 0);
       if (stop) return;
     }
   }
 
   for (let d1 = dist1(flip0, twist0, slice0); d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
-  return { moves: best, nodes: Math.min(spent, nodes) };
+  return { moves: best, nodes: Math.min(spent, nodes), phase1Nodes, phase2Nodes, candidates };
 }

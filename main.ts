@@ -1,2 +1,2 @@
-// Repository-root entry point required by the kit's runtime contract.
+// Repository-root entrypoint for the competition's /bot mount.
 import './bot/main.ts';

@@ -173,3 +173,35 @@ export function parseMoves(text) {
   }
   return out;
 }
+
+/** Conjugate by a proper rotation, relabelling centres too, so solved stays solved. */
+export function rotate(cube, faceMap) {
+  const s = cube.toFacelets();
+  const out = new Array(54);
+  for (let f = 0; f < 6; f++) out[9 * faceMap[f] + 4] = FACES[faceMap[f]];
+  for (const [colors, positions] of [[CORNER_COLOR, CORNER_FACELET], [EDGE_COLOR, EDGE_FACELET]]) {
+    for (let i = 0; i < colors.length; i++) {
+      const mapped = [...colors[i]].map(c => FACES[faceMap[FACES.indexOf(c)]]);
+      const j = colors.findIndex(c => mapped.every(x => c.includes(x)));
+      for (let k = 0; k < mapped.length; k++) {
+        out[positions[j][colors[j].indexOf(mapped[k])]] = FACES[faceMap[FACES.indexOf(s[positions[i][k]])]];
+      }
+    }
+  }
+  const result = Cube.fromFacelets(out.join(''));
+  if (!result) throw new Error('Invalid rotation');
+  return result;
+}
+
+export function inverse(cube) {
+  const result = new Cube();
+  for (let i = 0; i < 8; i++) {
+    result.cp[cube.cp[i]] = i;
+    result.co[cube.cp[i]] = (3 - cube.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    result.ep[cube.ep[i]] = i;
+    result.eo[cube.ep[i]] = cube.eo[i];
+  }
+  return result;
+}
