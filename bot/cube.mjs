@@ -174,23 +174,43 @@ export function parseMoves(text) {
   return out;
 }
 
-/** Conjugate by a proper rotation, relabelling centres too, so solved stays solved. */
-export function rotate(cube, faceMap) {
-  const s = cube.toFacelets();
-  const out = new Array(54);
-  for (let f = 0; f < 6; f++) out[9 * faceMap[f] + 4] = FACES[faceMap[f]];
-  for (const [colors, positions] of [[CORNER_COLOR, CORNER_FACELET], [EDGE_COLOR, EDGE_FACELET]]) {
-    for (let i = 0; i < colors.length; i++) {
-      const mapped = [...colors[i]].map(c => FACES[faceMap[FACES.indexOf(c)]]);
+const ROTATION_CACHE = new Map();
+
+/** Conjugate by a spatial symmetry, relabelling centres along with the cubies. */
+export function rotation(faceMap) {
+  const key = faceMap.join('');
+  if (ROTATION_CACHE.has(key)) return ROTATION_CACHE.get(key);
+  function maps(colors) {
+    const positions = new Uint8Array(colors.length);
+    const slots = colors.map((faces, i) => {
+      const mapped = [...faces].map(c => FACES[faceMap[FACES.indexOf(c)]]);
       const j = colors.findIndex(c => mapped.every(x => c.includes(x)));
-      for (let k = 0; k < mapped.length; k++) {
-        out[positions[j][colors[j].indexOf(mapped[k])]] = FACES[faceMap[FACES.indexOf(s[positions[i][k]])]];
-      }
-    }
+      if (j < 0) throw new Error('Invalid symmetry');
+      positions[i] = j;
+      return Uint8Array.from(mapped, f => colors[j].indexOf(f));
+    });
+    return { positions, slots };
   }
-  const result = Cube.fromFacelets(out.join(''));
-  if (!result) throw new Error('Invalid rotation');
-  return result;
+  const corners = maps(CORNER_COLOR), edges = maps(EDGE_COLOR);
+  function transform(cube, out = new Cube()) {
+    for (let i = 0; i < 8; i++) {
+      const p = cube.cp[i], to = corners.positions[i];
+      out.cp[to] = corners.positions[p];
+      out.co[to] = (corners.slots[i][cube.co[i]] - corners.slots[p][0] + 3) % 3;
+    }
+    for (let i = 0; i < 12; i++) {
+      const p = cube.ep[i], to = edges.positions[i];
+      out.ep[to] = edges.positions[p];
+      out.eo[to] = edges.slots[i][cube.eo[i]] ^ edges.slots[p][0];
+    }
+    return out;
+  }
+  ROTATION_CACHE.set(key, transform);
+  return transform;
+}
+
+export function rotate(cube, faceMap) {
+  return rotation(faceMap)(cube);
 }
 
 export function inverse(cube) {

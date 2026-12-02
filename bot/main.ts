@@ -1,9 +1,30 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cube, moveName, rotate, inverse } from './cube.mjs';
-import { initTables, solve } from './twophase.mjs';
+import { extendCoordinates, greedyToSubgroup, initBaselineBounds, initTables, screenPrefixes, searchCoordinates, solveCoordinates } from './twophase.mjs';
+
+import { solveBaseline } from './baseline-search.mjs';
 
 function simplify(moves) {
+  const stack = [];
+  for (const move of moves) {
+    const face = (move / 3) | 0;
+    const axis = face % 3;
+    let pair = stack.at(-1);
+    if (pair?.axis !== axis) {
+      pair = { axis, powers: [0, 0] };
+      stack.push(pair);
+    }
+    const side = face < 3 ? 0 : 1;
+    pair.powers[side] = (pair.powers[side] + move % 3 + 1) & 3;
+    if (!(pair.powers[0] || pair.powers[1])) stack.pop();
+  }
+  return stack.flatMap(({axis, powers}) => powers.flatMap((power, side) =>
+    power ? [(axis + 3 * side) * 3 + power - 1] : []));
+}
+
+function simplifyBaseline(moves) {
   moves = moves.slice();
   for (let i = 0; i + 1 < moves.length;) {
     const a = (moves[i] / 3) | 0, b = (moves[i+1] / 3) | 0;
@@ -19,8 +40,9 @@ function simplify(moves) {
   return moves;
 }
 
-const SET_BUDGET = 250_000_000;
-const PRIMARY_BUDGET = 3_000_000;
+const BASELINE_BUDGET = 250_000_000;
+const SET_BUDGET = 279_000_000;
+const RECOVERY_PLAN_END = 284_000_000;
 const PRE_MOVES = [3, 5, 6, 8, 12, 14, 15, 17];
 const ROTATIONS = [[0,1,2,3,4,5], [1,2,0,4,5,3], [2,0,1,5,3,4]];
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -48,50 +70,117 @@ function prepare(id) {
     direction,
     unmap: rotation.map((_, f) => rotation.indexOf(f)),
   })));
+  const roots = views.map(view => searchCoordinates(view.cube));
   let best = null;
 
-  function search(view, preMoves, budget, fallback = false, target = 16) {
-    budget = Math.min(budget, SET_BUDGET - setSpent);
-    if (budget <= 0 || (best && best.length <= 14)) return;
-    const state = preMoves.length === 0
-      ? view.cube
-      : new Cube().apply(preMoves).cornerMultiply(view.cube).edgeMultiply(view.cube);
-    const result = solve(state, {
-      maxLength: fallback ? 30 : best ? best.length - Math.max(1, preMoves.length) : 24,
-      nodes: budget, maxPhase2: fallback ? 18 : 10, first: fallback,
-      widePruning: preMoves.length >= 3,
-      stopLength: Math.max(0, target - preMoves.length),
-    });
-    setSpent += result.nodes;
-    if (!result.moves) return;
-    let moves = simplify([...result.moves, ...preMoves]);
+  function record(view, moves) {
     moves = moves.map(m => view.unmap[(m / 3) | 0] * 3 + m % 3);
     if (view.direction) moves = moves.reverse().map(m => ((m / 3) | 0) * 3 + 2 - m % 3);
-    if (!cube.clone().apply(moves).isSolved()) throw new Error('Search returned an invalid solution');
+    if (!cube.clone().apply(moves).isSolved()) throw new Error('Search returned an invalid solution for ' + id);
     if (!best || moves.length < best.length) best = moves;
+  }
+
+  function baselineSearch(view, premoves, budget, fallback = false, target = 16) {
+    budget = Math.min(budget, BASELINE_BUDGET - setSpent);
+    if (budget <= 0 || (best && best.length <= 14)) return;
+    const state = premoves.length === 0 ? view.cube
+      : new Cube().apply(premoves).cornerMultiply(view.cube).edgeMultiply(view.cube);
+    const result = solveBaseline(state, {
+      maxLength: fallback ? 30 : best ? best.length - Math.max(1, premoves.length) : 24,
+      nodes: budget, maxPhase2: fallback ? 18 : 10, first: fallback,
+      widePruning: premoves.length >= 3, stopLength: Math.max(0, target - premoves.length),
+    });
+    setSpent += result.nodes;
+    if (result.moves) record(view, simplifyBaseline([...result.moves, ...premoves]));
+  }
+
+  function search(view, preMoves, budget, target = 16, layer = null) {
+    budget = Math.min(budget, SET_BUDGET - setSpent);
+    if (budget <= 0 || (best && best.length <= 14)) return 0;
+    const root = preMoves.length === 0 ? roots[views.indexOf(view)] : searchCoordinates(
+      new Cube().apply(preMoves).cornerMultiply(view.cube).edgeMultiply(view.cube));
+    const result = solveCoordinates(root, {
+      maxLength: best.length - Math.max(1, preMoves.length),
+      nodes: budget, layer,
+      stopLength: Math.max(0, target - preMoves.length),
+      acceptCandidate: moves => record(view, simplify([...moves, ...preMoves])),
+    });
+    setSpent += result.nodes;
+    return result.nodes;
   }
 
   return {
     id,
     get length() { return best?.length ?? Infinity; },
-    seed() {
+    seedBaseline() {
       for (let i = 0; i < views.length; i++) {
-        if (i === views.length - 1 && !best) search(views[0], [], PRIMARY_BUDGET, true);
-        else search(views[i], [], PRIMARY_BUDGET);
+        if (i === views.length - 1 && !best) baselineSearch(views[0], [], 3_000_000, true);
+        else baselineSearch(views[i], [], 3_000_000);
         if (best && best.length <= 16) break;
       }
-      if (!best) throw new Error('No solution within the fixed search budget for ' + id);
+      if (!best) throw new Error('No baseline solution for ' + id);
     },
-    improve(prefixes, attemptBudget, passBudget, target) {
-      const end = Math.min(SET_BUDGET, setSpent + passBudget);
-      for (const view of views) for (const preMoves of prefixes) {
+    improveBaseline(prefixes, attemptBudget, passBudget, target) {
+      const end = Math.min(BASELINE_BUDGET, setSpent + passBudget);
+      for (const view of views) for (const premoves of prefixes) {
         if (best.length <= target || setSpent >= end) return;
-        search(view, preMoves, Math.min(attemptBudget, end - setSpent), false, target);
+        baselineSearch(view, premoves, Math.min(attemptBudget, end - setSpent), false, target);
       }
     },
+    direct(passBudget) {
+      const end = Math.min(SET_BUDGET, setSpent + passBudget);
+      const room = views.map(() => Math.floor((end - setSpent) / views.length));
+      for (let d1 = 0; d1 < best.length && setSpent < end && room.some(n => n > 0); d1++) {
+        for (let i = 0; i < views.length && d1 < best.length && setSpent < end; i++) {
+          room[i] -= search(views[i], [], Math.min(room[i], end - setSpent), 16, d1);
+        }
+      }
+    },
+    improveRecovered(prefixes, attemptBudget, end, target) {
+      for (let i = 0; i < views.length; i++) {
+        const view = views[i];
+        const viewEnd = setSpent + Math.ceil((end - setSpent) / (views.length - i));
+        for (const premoves of prefixes) {
+          if (best.length <= target || setSpent >= end) return;
+          if (setSpent >= viewEnd) break;
+          search(view, premoves, Math.min(attemptBudget, viewEnd - setSpent), target);
+        }
+      }
+    },
+    screen(depth, radius, attemptBudget, passBudget, target, greedy = false) {
+      const end = Math.min(SET_BUDGET, setSpent + passBudget);
+      const descent = [];
+      const scratch = new Uint32Array(6);
+      for (let i = 0; i < views.length; i++) {
+        if (best.length <= target || setSpent >= end) return;
+        const view = views[i];
+        const viewBudget = Math.ceil((end - setSpent) / (views.length - i));
+        setSpent += screenPrefixes(view.cube, depth, radius, viewBudget, (prefix, code, room) => {
+          let spent = 0;
+          let front = prefix;
+          if (greedy) {
+            const probe = greedyToSubgroup(code, room, descent);
+            spent = probe.spent;
+            if (!probe.reached) return { spent, done: false };
+            front = [...prefix, ...descent];
+          }
+          const maxLength = best.length - front.length - 1;
+          if (room > spent && maxLength >= 0) {
+            const result = solveCoordinates(extendCoordinates(roots[i], front, greedy ? 0 : code, scratch), {
+              maxLength, nodes: Math.min(attemptBudget, room - spent), layer: greedy ? 0 : null,
+              stopLength: Math.max(0, target - front.length),
+              acceptCandidate: moves => record(view, simplify([...front, ...moves])),
+            });
+            spent += result.nodes;
+          }
+          return { spent, done: best.length <= target };
+        });
+      }
+    },
+    answer() { return best.map(moveName).join(' ') + '\n'; },
     save() {
       mkdirSync(join(output, id), { recursive: true });
-      writeFileSync(join(output, id, 'solution.txt'), best.map(moveName).join(' ') + '\n');
+      writeFileSync(join(output, id, 'solution.txt'), this.answer());
     },
   };
 }
@@ -106,19 +195,42 @@ function marginal(length) {
 }
 
 initTables();
+initBaselineBounds();
 const jobs = readdirSync(input).sort().map(prepare);
-for (const job of jobs) job.seed();
+for (const job of jobs) job.seedBaseline();
 const priority = () => jobs.slice().sort((a, b) => marginal(b.length) - marginal(a.length));
-for (const job of priority()) job.improve(singleMoves, 100_000, 4_800_000, 16);
-// Try to reach the generator's maximum scramble length before fine improvements.
+for (const job of priority()) job.improveBaseline(singleMoves, 100_000, 4_800_000, 16);
 for (const job of priority()) {
-  if (job.length >= 19) job.improve(tripleMoves, 5_000, 15_000_000, 17);
+  if (job.length >= 19) job.improveBaseline(tripleMoves, 5_000, 15_000_000, 17);
 }
 for (const job of priority()) {
-  if (job.length > 16) job.improve(doubleMoves, 25_000, 6_000_000, 16);
+  if (job.length > 16) job.improveBaseline(doubleMoves, 25_000, 6_000_000, 16);
 }
-for (const job of priority()) job.improve(tripleMoves, 7_000, 3_000_000, 14);
-for (const job of jobs) {
+for (const job of priority()) job.improveBaseline(tripleMoves, 7_000, 3_000_000, 14);
+const floor = jobs.map(job => job.length);
+const digest = createHash('sha256');
+for (const job of jobs) digest.update(job.answer());
+console.error('Baseline floor:', setSpent, floor.join(','), digest.digest('hex'));
+
+const hard = () => jobs.filter(job => job.length >= 18).sort((a, b) => b.length - a.length);
+for (const job of priority()) if (job.length >= 17) job.direct(115_000);
+for (const job of hard()) job.screen(6, 8, 220, 225_000, 17, true);
+const doubleEnd = Math.min(SET_BUDGET, setSpent + Math.floor((RECOVERY_PLAN_END - setSpent) / 5));
+for (const job of priority()) if (job.length >= 17) {
+  job.improveRecovered(doubleMoves, 20_000, Math.min(doubleEnd, setSpent + 1_650_000), 16);
+}
+const tripleEnd = Math.min(SET_BUDGET, setSpent + Math.floor(0.85 * (RECOVERY_PLAN_END - setSpent)));
+for (const job of priority()) if (job.length >= 17) {
+  job.improveRecovered(tripleMoves, 4_800, Math.min(tripleEnd, setSpent + 3_600_000), 16);
+}
+for (const job of hard()) job.screen(4, 8, 900, 390_000, 17);
+for (const job of hard()) job.screen(5, 8, 750, 540_000, 17);
+for (const job of priority()) if (job.length >= 17) {
+  job.improveRecovered(singleMoves, 30_000, Math.min(SET_BUDGET, setSpent + 600_000), 16);
+}
+for (let i = 0; i < jobs.length; i++) {
+  const job = jobs[i];
+  if (job.length > floor[i]) throw new Error('Baseline floor displaced for ' + job.id);
   job.save();
   console.error(job.id + ': ' + job.length + ' moves');
 }
