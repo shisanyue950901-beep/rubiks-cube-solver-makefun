@@ -366,6 +366,38 @@ function buildGroup() {
   T.composeFrame = composeFrame;
 }
 
+// Extend the existing exact subgroup distances after the protected floor has
+// finished. The distance byte also stores a shortest predecessor turn.
+export function extendGroupNine() {
+  if(T.groupLimit>=9) return;
+  const distance=T.groupDistance, moves=T.groupMoves, ties=T.groupMoveMask;
+  const twist=T.twistJump, frames=T.frameMove;
+  let added=0;
+  for(let i=0;i<distance.length;i++) {
+    const entry=distance[i];
+    if(entry<127 || entry>144) continue;
+    const backFace=(((entry-1)%18)/3)|0;
+    const row=((i/N_TWIST)|0)*18, tr=(i%N_TWIST)*18;
+    for(let m=0;m<18;m++) {
+      if(FACE[m]===backFace) continue;
+      const offset=moves[row+m]>>>4, t=(tr+m)*16;
+      const back=m+2-2*(m%3);
+      let mask=ties[row+m];
+      while(mask) {
+        const bit=mask&-mask;
+        mask^=bit;
+        const sym=31-Math.clz32(bit);
+        const next=offset+twist[t+sym];
+        if(distance[next]!==255) continue;
+        distance[next]=145+frames[sym*18+back];
+        added++;
+      }
+    }
+  }
+  T.groupLimit=9;
+  console.error('Depth-nine additions',added);
+}
+
 export const tableData = () => T;
 
 export function initBaselineBounds() {
@@ -448,9 +480,9 @@ export function subgroupStep(code, move) {
   return ((i << 4) | T.composeFrame[sym * 16 + frame]) >>> 0;
 }
 
-function subgroupDistance(code) {
+export function subgroupDistance(code) {
   const entry = T.groupDistance[code >>> 4];
-  return entry === 255 ? GROUP_LIMIT + 1 : ((entry + 17) / 18) | 0;
+  return entry === 255 ? T.groupLimit + 1 : ((entry + 17) / 18) | 0;
 }
 
 export function greedyToSubgroup(code, budget, out) {
@@ -503,6 +535,71 @@ export function screenPrefixes(cube, depth, radius, budget, visit) {
     return true;
   }
   walk(subgroupStart(cube), 0, NO_MOVE);
+  return spent;
+}
+
+// A left premove P changes the input to P * cube. Propagate coordinates of P
+// and project into the input view before starting an expensive search.
+export function screenPremoves(cube, depth, radius, budget, visit) {
+  const twists = new Uint16Array(N_TWIST);
+  const flips = new Uint16Array(N_FLIP);
+  const slices = new Uint16Array(N_SLICE1);
+  const state = new Cube();
+  for (let twist = 0; twist < N_TWIST; twist++) {
+    COORD.twist.set(state, twist);
+    let mapped = 0;
+    for (let i = 0; i < 7; i++) mapped = mapped * 3 + (state.co[cube.cp[i]] + cube.co[i]) % 3;
+    twists[twist] = mapped;
+  }
+  for (let flip = 0; flip < N_FLIP; flip++) {
+    COORD.flip.set(state, flip);
+    let mapped = 0;
+    for (let i = 0; i < 11; i++) mapped = (mapped << 1) | (state.eo[cube.ep[i]] ^ cube.eo[i]);
+    flips[flip] = mapped;
+  }
+  for (let slice = 0; slice < N_SLICE1; slice++) {
+    COORD.FRtoBR.set(state, slice * 24);
+    state.edgeMultiply(cube);
+    slices[slice] = (COORD.FRtoBR.get(state) / 24) | 0;
+  }
+  const flipMoves = T.flip, twistMoves = T.twist, sliceMoves = T.slice;
+  const group = T.group, twistSym = T.twistSym, distances = T.groupDistance;
+  const path = new Int8Array(depth);
+  const bound = radius * 18;
+  let spent = 0;
+  function walk(level, last, flip, twist, slice, end) {
+    const next = NEXT1[last];
+    const flipRow = flip * 18, twistRow = twist * 18, sliceRow = slice * 18;
+    const leaf = level + 1 === depth;
+    for (let k = 0; k < next.length && spent < end; k++) {
+      const move = next[k];
+      spent++;
+      path[level] = move;
+      const nextFlip = flipMoves[flipRow + move];
+      const nextTwist = twistMoves[twistRow + move];
+      const nextSlice = sliceMoves[sliceRow + move];
+      if (leaf) {
+        const pair = group[flips[nextFlip] * N_SLICE1 + slices[nextSlice]];
+        const index = (pair >>> 4) + twistSym[twists[nextTwist] * 16 + (pair & 15)];
+        if (radius <= T.groupLimit && distances[index] > bound) continue;
+        const code = ((index << 4) | (pair & 15)) >>> 0;
+        const trial = visit(path, code, end - spent);
+        spent += trial.spent;
+        if (trial.done) return true;
+      } else if (walk(level + 1, move, nextFlip, nextTwist, nextSlice, end)) return true;
+    }
+    return false;
+  }
+  // The inverse leading quarter turn has identical phase-one coordinates.
+  // Its separate permutation root is tested at each phase-one leaf.
+  const firstMoves = ALL_MOVES.filter(move => !IN_MOVES2[move] && move % 3 === 0);
+  for (let k = 0; k < firstMoves.length && spent < budget; k++) {
+    const move = firstMoves[k];
+    const end = spent + Math.ceil((budget - spent) / (firstMoves.length - k));
+    spent++;
+    path[0] = move;
+    if (walk(1, move, flipMoves[move], twistMoves[move], sliceMoves[move], end)) break;
+  }
   return spent;
 }
 
@@ -725,23 +822,79 @@ export function extendCoordinates(root, moves, code, out) {
   return out;
 }
 
+
+// Project the premove permutation coordinates into P * cube once a screen
+// accepts it. Both leading-quarter-turn variants share these fixed maps.
+export function leftCoordinates(cube) {
+  function transform(coord, size, name) {
+    const map = new Uint16Array(size);
+    const source = new Cube();
+    const product = { cp: new Int16Array(8), ep: new Int16Array(12) };
+    const input = cube[name], sourcePermutation = source[name], destination = product[name];
+    for (let index = 0; index < size; index++) {
+      coord.set(source, index);
+      for (let i = 0; i < input.length; i++) destination[i] = sourcePermutation[input[i]];
+      map[index] = coord.get(product);
+    }
+    return map;
+  }
+  const corners = transform(COORD.URFtoDLF, N_URFtoDLF, 'cp');
+  const slice = transform(COORD.FRtoBR, N_FRtoBR, 'ep');
+  const up = transform(COORD.URtoUL, N_URtoUL, 'ep');
+  const down = transform(COORD.UBtoDF, N_UBtoDF, 'ep');
+  const caches = Array.from({ length: 2 }, () => {
+    const downPath = new Uint16Array(9);
+    downPath[0] = COORD.UBtoDF.get(new Cube());
+    return {
+      cornerPath: new Uint16Array(9), slicePath: new Uint16Array(9),
+      upPath: new Uint16Array(9), downPath, previous: new Int8Array(8).fill(-1),
+    };
+  });
+  const cornerMoves = T.URFtoDLF, sliceMoves = T.FRtoBR;
+  const upMoves = T.URtoUL, downMoves = T.UBtoDF;
+  const inputParity = cornerParity(cube);
+  return (word, code, out, invertedFirst = false) => {
+    const { cornerPath, slicePath, upPath, downPath, previous } = caches[Number(invertedFirst)];
+    let changed = false, parity = inputParity;
+    for (let depth = 0; depth < word.length; depth++) {
+      const move = word[depth] + (depth === 0 && invertedFirst ? 2 : 0);
+      parity ^= Number(move % 3 !== 1);
+      changed ||= previous[depth] !== move;
+      if (!changed) continue;
+      previous[depth] = move;
+      cornerPath[depth + 1] = cornerMoves[cornerPath[depth] * 18 + move];
+      slicePath[depth + 1] = sliceMoves[slicePath[depth] * 18 + move];
+      upPath[depth + 1] = upMoves[upPath[depth] * 18 + move];
+      downPath[depth + 1] = downMoves[downPath[depth] * 18 + move];
+    }
+    previous[word.length] = -1;
+    const length = word.length;
+    out[0] = code;
+    out[1] = slice[slicePath[length]];
+    out[2] = parity;
+    out[3] = corners[cornerPath[length]];
+    out[4] = up[upPath[length]];
+    out[5] = down[downPath[length]];
+    return out;
+  };
+}
+
 export function solve(cube, options) {
   initTables();
   return solveCoordinates(searchCoordinates(cube), options);
 }
 
-export function solveCoordinates(root, {
-  maxLength = 22, nodes = Infinity, first = false, stopLength = 0, layer = null, acceptCandidate,
-} = {}) {
-  const group0 = root[0], frtobr0 = root[1], parity0 = root[2];
-  const urftodlf0 = root[3], urtoul0 = root[4], ubtodf0 = root[5];
+let sharedCoordinateSolver;
+export function solveCoordinates(root, options) {
+  sharedCoordinateSolver ??= createCoordinateSolver();
+  return sharedCoordinateSolver(root, options);
+}
 
+function createCoordinateSolver() {
+  let group0, frtobr0, parity0, urftodlf0, urtoul0, ubtodf0;
+  let maxLength, nodes, first, stopLength, layer, acceptCandidate, alternateRoot, maxPhase1, groupLimit;
+  let best, bestLen, spent, stop;
   const path = new Int8Array(64);
-  let best = null;
-  let bestLen = maxLength + 1;
-  let spent = 0;
-  let stop = false;
-
   const cpMoves = T.URFtoDLF, epMoves = T.URtoDF, sliceOrderMoves = T.FRtoBR;
   const epBound = T.sliceURtoDFParity, cpBound = T.sliceURFtoDLFParity, exact2 = T.distance2;
   const epDown = T.edgeDownhill, cpDown = T.cornerDownhill, exactDown = T.exactDownhill;
@@ -783,12 +936,12 @@ export function solveCoordinates(root, {
     return false;
   }
 
-  function startPhase2(d1) {
-    let urftodlf = urftodlf0;
-    let frtobr = frtobr0;
-    let parity = parity0;
-    let urtoul = urtoul0;
-    let ubtodf = ubtodf0;
+  function startPhase2(d1,variant=0) {
+    let urftodlf = variant ? alternateRoot[3] : urftodlf0;
+    let frtobr = variant ? alternateRoot[1] : frtobr0;
+    let parity = variant ? alternateRoot[2] : parity0;
+    let urtoul = variant ? alternateRoot[4] : urtoul0;
+    let ubtodf = variant ? alternateRoot[5] : ubtodf0;
     for (let i = 0; i < d1; i++) {
       const m = path[i];
       urftodlf = T.URFtoDLF[urftodlf * 18 + m];
@@ -804,8 +957,8 @@ export function solveCoordinates(root, {
       if (++spent > nodes) { stop = true; return; }
       if (d2 === 0 || phase2(d1, d2, urtodf, urftodlf, frtobr, parity, last)) {
         best = Array.from(path.subarray(0, d1 + d2));
-        acceptCandidate?.(best);
-        bestLen = d1 + d2;
+        const limit = acceptCandidate?.(best, variant);
+        bestLen = typeof limit === 'number' ? Math.min(maxLength + 1, limit + 1) : d1 + d2;
         if (first || best.length <= stopLength) stop = true;
         return;
       }
@@ -819,7 +972,10 @@ export function solveCoordinates(root, {
   function phase1(depth, togo, code, last) {
     if (togo === 0) {
       if ((code >>> 4) !== 0) return;
-      if (depth === 0 || !IN_MOVES2[path[depth - 1]]) startPhase2(depth);
+      if (depth === 0 || !IN_MOVES2[path[depth - 1]]) {
+        startPhase2(depth);
+        if(alternateRoot && !stop) startPhase2(depth,1);
+      }
       return;
     }
     const next = NEXT1[last];
@@ -827,8 +983,8 @@ export function solveCoordinates(root, {
     const frame = code & 15, index = code >>> 4;
     const row = ((index / N_TWIST) | 0) * 18, twist = (index % N_TWIST) * 18;
     const remaining = togo - 1;
-    const bound = remaining <= GROUP_LIMIT ? remaining * 18 : 255;
-    const siblingBound = togo <= GROUP_LIMIT ? togo * 18 : 255;
+    const bound = remaining <= groupLimit ? remaining * 18 : 255;
+    const siblingBound = togo <= groupLimit ? togo * 18 : 255;
     for (let k = 0; k < next.length; k++) {
       if (++spent > nodes) { stop = true; return; }
       const m = next[k];
@@ -847,10 +1003,19 @@ export function solveCoordinates(root, {
     }
   }
 
-  const lower = Math.min(subgroupDistance(group0), GROUP_LIMIT + 1);
-  const lastLayer = layer ?? maxLength;
+  return (root, options = {}) => {
+    ({maxLength=22,nodes=Infinity,first=false,stopLength=0,layer=null,acceptCandidate,alternateRoot=null,maxPhase1=Infinity}=options);
+    [group0,frtobr0,parity0,urftodlf0,urtoul0,ubtodf0]=root;
+    best=null;
+    bestLen=maxLength+1;
+    spent=0;
+    stop=false;
+    groupLimit=T.groupLimit;
+  const lower = Math.min(subgroupDistance(group0), groupLimit + 1);
+  const lastLayer = layer ?? Math.min(maxLength,maxPhase1);
   for (let d1 = Math.max(lower, layer ?? 0); d1 <= lastLayer && d1 < bestLen && !stop; d1++) {
     phase1(0, d1, group0, NO_MOVE);
   }
   return { moves: best, nodes: Math.min(spent, nodes), complete: !stop };
+}
 }
