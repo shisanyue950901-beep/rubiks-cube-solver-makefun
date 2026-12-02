@@ -9,8 +9,6 @@
 //                                                    moves and `nodes` search nodes; with `first`, the first one
 
 import { BASIC, Cube, rotation } from './cube.mjs';
-import { readFileSync } from 'node:fs';
-import { brotliDecompressSync } from 'node:zlib';
 
 // ---------------------------------------------------------------- coordinates (cubejs's Include)
 
@@ -364,6 +362,7 @@ function buildGroup() {
   T.frameMove = frameMove;
   T.unframeMove = unframeMove;
   T.composeFrame = composeFrame;
+  return flipSym;
 }
 
 // Extend the existing exact subgroup distances after the protected floor has
@@ -401,30 +400,6 @@ export function extendGroupNine() {
 export const tableData = () => T;
 
 export function initBaselineBounds() {
-  const load = name => brotliDecompressSync(readFileSync(new URL(`./data/${name}.br`, import.meta.url)));
-  T.sliceTwist = load('sliceTwist');
-  T.sliceFlip = load('sliceFlip');
-  // Coordinate orbits under independently exchanging each pair of opposite faces.
-  // Every representative is the smallest index in its orbit, so it is decoded first.
-  const blob = load('twistFlip-symmetry');
-  const mapsLength = (N_TWIST + N_FLIP) * 8;
-  const maps = new Uint16Array(mapsLength);
-  for (let i = 0; i < mapsLength; i++) maps[i] = blob.readUInt16LE(i * 2);
-  const flipOffset = N_TWIST * 8;
-  let cursor = mapsLength * 2;
-  // Representatives occur in index order. Fill the entire orbit when
-  // consuming its single stored byte.
-  const twistFlip = new Uint8Array(N_TWIST * N_FLIP).fill(255);
-  for (let t = 0; t < N_TWIST; t++) for (let f = 0; f < N_FLIP; f++) {
-    const index = t * N_FLIP + f;
-    if (twistFlip[index] !== 255) continue;
-    const bound = blob[cursor++];
-    for (let sym = 0; sym < 8; sym++) {
-      twistFlip[maps[t * 8 + sym] * N_FLIP + maps[flipOffset + f * 8 + sym]] = bound;
-    }
-  }
-  T.twistFlip = twistFlip;
-  if (cursor !== blob.length) throw new Error('Invalid symmetry table');
   const distance = T.groupDistance;
   const six = new Uint32Array(1 << 16), seven = new Uint32Array(1 << 19);
   const eight = new Uint32Array(Math.ceil(distance.length / 32));
@@ -620,18 +595,276 @@ function moveTable(corners, coord, size) {
   return table;
 }
 
-function pruningTable(size, moves, next) {
+function pairPruning(na, nb, moveA, moveB, qA, qB) {
+  const size = na * nb;
   const table = new Uint8Array(size).fill(255);
   table[0] = 0;
   let done = 1;
+  let curQ = qA, nxtQ = qB, qLen = 1;
+  const qCap = qA.length;
+  curQ[0] = 0;
+  const aOff = new Int32Array(18);
+  const half = size >>> 1;
   for (let depth = 0; done < size; depth++) {
-    for (let i = 0; i < size; i++) {
-      if (table[i] !== depth) continue;
-      for (const m of moves) {
-        const j = next(i, m);
-        if (table[j] === 255) {
-          table[j] = depth + 1;
-          done++;
+    const nextDepth = depth + 1;
+    if (qLen >= 0 && done < half) {
+      let nLen = 0, overflow = false;
+      for (let q = 0; q < qLen; q++) {
+        const idx = curQ[q];
+        const a = (idx / nb) | 0;
+        const b = idx - a * nb;
+        const ra = a * 18, rb = b * 18;
+        for (let m = 0; m < 18; m++) {
+          const j = moveA[ra + m] * nb + moveB[rb + m];
+          if (table[j] === 255) {
+            table[j] = nextDepth;
+            done++;
+            if (!overflow) {
+              if (nLen < qCap) nxtQ[nLen++] = j;
+              else overflow = true;
+            }
+          }
+        }
+      }
+      if (overflow) qLen = -1;
+      else { const tmp = curQ; curQ = nxtQ; nxtQ = tmp; qLen = nLen; }
+    } else if (done < half) {
+      let idx = 0;
+      for (let a = 0; a < na; a++) {
+        const ra = a * 18;
+        let hasA = false;
+        for (let b = 0; b < nb; b++, idx++) {
+          if (table[idx] !== depth) continue;
+          if (!hasA) { for (let m = 0; m < 18; m++) aOff[m] = moveA[ra + m] * nb; hasA = true; }
+          const rb = b * 18;
+          for (let m = 0; m < 18; m++) {
+            const j = aOff[m] + moveB[rb + m];
+            if (table[j] === 255) { table[j] = nextDepth; done++; }
+          }
+        }
+      }
+    } else {
+      let idx = 0;
+      for (let a = 0; a < na; a++) {
+        const ra = a * 18;
+        let hasA = false;
+        for (let b = 0; b < nb; b++, idx++) {
+          if (table[idx] !== 255) continue;
+          if (!hasA) { for (let m = 0; m < 18; m++) aOff[m] = moveA[ra + m] * nb; hasA = true; }
+          const rb = b * 18;
+          for (let m = 0; m < 18; m++) {
+            if (table[aOff[m] + moveB[rb + m]] === depth) { table[idx] = nextDepth; done++; break; }
+          }
+        }
+      }
+    }
+  }
+  return table;
+}
+
+function twistFlipSymPruning(flipSym, qA, qB) {
+  const nSym = 8;
+  const twistSym = T.twistSym, twistMoves = T.twist, flipMoves = T.flip;
+  const twistClass = new Uint16Array(N_TWIST);
+  const twistToSym = new Uint8Array(N_TWIST);
+  const twistRep = new Uint16Array(400);
+  let nClass = 0;
+  for (let t = 0; t < N_TWIST; t++) {
+    let best = t, first = 0;
+    for (let s = 1; s < nSym; s++) {
+      const u = twistSym[t * 16 + s];
+      if (u < best) { best = u; first = s; }
+    }
+    if (best === t) {
+      twistClass[t] = nClass;
+      twistToSym[t] = 0;
+      twistRep[nClass++] = t;
+    } else {
+      twistClass[t] = twistClass[best];
+      twistToSym[t] = first;
+    }
+  }
+  const cNextOff = new Int32Array(nClass * 18);
+  const cMask = new Uint8Array(nClass * 18);
+  const cFirstSym = new Uint8Array(nClass * 18);
+  for (let c = 0; c < nClass; c++) {
+    const t = twistRep[c];
+    for (let m = 0; m < 18; m++) {
+      const nt = twistMoves[t * 18 + m];
+      const nc = twistClass[nt];
+      const rep = twistRep[nc];
+      let mask = 0, first = 0;
+      for (let s = nSym - 1; s >= 0; s--) if (twistSym[nt * 16 + s] === rep) { mask |= 1 << s; first = s; }
+      cNextOff[c * 18 + m] = nc * N_FLIP;
+      cMask[c * 18 + m] = mask;
+      cFirstSym[c * 18 + m] = first;
+    }
+  }
+  const flipJump = new Uint16Array(N_FLIP * 18 * 8);
+  for (let i = 0; i < N_FLIP * 18; i++) {
+    const nf = flipMoves[i] * 16, base = i * 8;
+    for (let s = 0; s < 8; s++) flipJump[base + s] = flipSym[nf + s];
+  }
+  const rSize = nClass * N_FLIP;
+  const red = new Uint8Array(rSize).fill(255);
+  red[0] = 0;
+  let done = 1;
+  let curQ = qA, nxtQ = qB, qLen = 1;
+  const qCap = qA.length;
+  curQ[0] = 0;
+  const half = rSize >>> 1;
+  for (let depth = 0; done < rSize; depth++) {
+    const nextDepth = depth + 1;
+    if (qLen >= 0 && done < half) {
+      let nLen = 0, overflow = false;
+      for (let q = 0; q < qLen; q++) {
+        const idx = curQ[q];
+        const c = idx >>> 11, f = idx & 2047;
+        const rc = c * 18, rf = f * 18;
+        for (let m = 0; m < 18; m++) {
+          const off = cNextOff[rc + m];
+          const fj = (rf + m) * 8;
+          let mask = cMask[rc + m];
+          while (mask) {
+            const bit = mask & -mask;
+            mask ^= bit;
+            const j = off + flipJump[fj + (31 - Math.clz32(bit))];
+            if (red[j] === 255) {
+              red[j] = nextDepth;
+              done++;
+              if (!overflow) {
+                if (nLen < qCap) nxtQ[nLen++] = j;
+                else overflow = true;
+              }
+            }
+          }
+        }
+      }
+      if (overflow) qLen = -1;
+      else { const tmp = curQ; curQ = nxtQ; nxtQ = tmp; qLen = nLen; }
+    } else if (done < half) {
+      let idx = 0;
+      for (let c = 0; c < nClass; c++) {
+        const rc = c * 18;
+        for (let f = 0; f < N_FLIP; f++, idx++) {
+          if (red[idx] !== depth) continue;
+          const rf = f * 18;
+          for (let m = 0; m < 18; m++) {
+            const off = cNextOff[rc + m];
+            const fj = (rf + m) * 8;
+            let mask = cMask[rc + m];
+            while (mask) {
+              const bit = mask & -mask;
+              mask ^= bit;
+              const j = off + flipJump[fj + (31 - Math.clz32(bit))];
+              if (red[j] === 255) { red[j] = nextDepth; done++; }
+            }
+          }
+        }
+      }
+    } else {
+      let idx = 0;
+      for (let c = 0; c < nClass; c++) {
+        const rc = c * 18;
+        for (let f = 0; f < N_FLIP; f++, idx++) {
+          if (red[idx] !== 255) continue;
+          const rf = f * 18;
+          for (let m = 0; m < 18; m++) {
+            if (red[cNextOff[rc + m] + flipJump[(rf + m) * 8 + cFirstSym[rc + m]]] === depth) {
+              red[idx] = nextDepth;
+              done++;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  const full = new Uint8Array(N_TWIST * N_FLIP);
+  for (let t = 0; t < N_TWIST; t++) {
+    const off = twistClass[t] * N_FLIP;
+    const s = twistToSym[t];
+    const dst = t * N_FLIP;
+    if (s === 0) {
+      full.set(red.subarray(off, off + N_FLIP), dst);
+    } else {
+      for (let f = 0; f < N_FLIP; f++) full[dst + f] = red[off + flipSym[f * 16 + s]];
+    }
+  }
+  return full;
+}
+
+function phase2Pruning(coordMoves, qA, qB) {
+  const nC = N_URFtoDLF, nSP = N_SLICE2 * N_PARITY;
+  const size = nC * nSP;
+  const table = new Uint8Array(size).fill(255);
+  const spMove = new Uint8Array(nSP * 10);
+  for (let s = 0; s < N_SLICE2; s++) {
+    for (let p = 0; p < 2; p++) {
+      const sp = s * 2 + p;
+      for (let k = 0; k < 10; k++) {
+        const m = MOVES2[k];
+        spMove[sp * 10 + k] = T.FRtoBR[s * 18 + m] * 2 + PARITY_MOVE[p][m];
+      }
+    }
+  }
+  const cMove = new Int32Array(nC * 10);
+  for (let c = 0; c < nC; c++) {
+    const rc = c * 18, dst = c * 10;
+    for (let k = 0; k < 10; k++) cMove[dst + k] = coordMoves[rc + MOVES2[k]] * nSP;
+  }
+  table[0] = 0;
+  let done = 1;
+  let curQ = qA, nxtQ = qB, qLen = 1;
+  const qCap = qA.length;
+  curQ[0] = 0;
+  const half = size >>> 1;
+  for (let depth = 0; done < size; depth++) {
+    const nextDepth = depth + 1;
+    if (qLen >= 0 && done < half) {
+      let nLen = 0, overflow = false;
+      for (let q = 0; q < qLen; q++) {
+        const idx = curQ[q];
+        const c = (idx / nSP) | 0;
+        const sp = idx - c * nSP;
+        const rc = c * 10, rsp = sp * 10;
+        for (let k = 0; k < 10; k++) {
+          const j = cMove[rc + k] + spMove[rsp + k];
+          if (table[j] === 255) {
+            table[j] = nextDepth;
+            done++;
+            if (!overflow) {
+              if (nLen < qCap) nxtQ[nLen++] = j;
+              else overflow = true;
+            }
+          }
+        }
+      }
+      if (overflow) qLen = -1;
+      else { const tmp = curQ; curQ = nxtQ; nxtQ = tmp; qLen = nLen; }
+    } else if (done < half) {
+      let idx = 0;
+      for (let c = 0; c < nC; c++) {
+        const rc = c * 10;
+        for (let sp = 0; sp < nSP; sp++, idx++) {
+          if (table[idx] !== depth) continue;
+          const rsp = sp * 10;
+          for (let k = 0; k < 10; k++) {
+            const j = cMove[rc + k] + spMove[rsp + k];
+            if (table[j] === 255) { table[j] = nextDepth; done++; }
+          }
+        }
+      }
+    } else {
+      let idx = 0;
+      for (let c = 0; c < nC; c++) {
+        const rc = c * 10;
+        for (let sp = 0; sp < nSP; sp++, idx++) {
+          if (table[idx] !== 255) continue;
+          const rsp = sp * 10;
+          for (let k = 0; k < 10; k++) {
+            if (table[cMove[rc + k] + spMove[rsp + k]] === depth) { table[idx] = nextDepth; done++; break; }
+          }
         }
       }
     }
@@ -711,7 +944,7 @@ function buildExactPhase2() {
 }
 
 /** Builds every table once. */
-export function initTables(generate = false) {
+export function initTables() {
   if (T.ready) return;
   T.twist = moveTable(true, 'twist', N_TWIST);
   T.flip = moveTable(false, 'flip', N_FLIP);
@@ -742,49 +975,13 @@ export function initTables(generate = false) {
       T.merge[x * 336 + y] = v === -1 ? -1 : COORD.URtoDF.get(b);
     }
   }
-  if (!generate) {
-    const load = name => brotliDecompressSync(readFileSync(new URL(`./data/${name}.br`, import.meta.url)));
-    for (const [name, size] of [
-      ['sliceURFtoDLFParity', N_SLICE2 * N_URFtoDLF * N_PARITY],
-      ['sliceURtoDFParity', N_SLICE2 * N_URtoDF * N_PARITY],
-    ]) {
-      T[name] = load(name);
-      if (T[name].length !== size) throw new Error(`Invalid ${name} table`);
-    }
-    buildGroup();
-    buildExactPhase2();
-    T.ready = true;
-    return;
-  }
-  const all = Array.from({ length: 18 }, (_, m) => m);
-  T.sliceTwist = pruningTable(N_SLICE1 * N_TWIST, all, (i, m) => {
-    const slice = i % N_SLICE1;
-    const twist = (i / N_SLICE1) | 0;
-    return T.twist[twist * 18 + m] * N_SLICE1 + T.slice[slice * 18 + m];
-  });
-  T.sliceFlip = pruningTable(N_SLICE1 * N_FLIP, all, (i, m) => {
-    const slice = i % N_SLICE1;
-    const flip = (i / N_SLICE1) | 0;
-    return T.flip[flip * 18 + m] * N_SLICE1 + T.slice[slice * 18 + m];
-  });
-  T.twistFlip = pruningTable(N_TWIST * N_FLIP, all, (i, m) => {
-    const flip = i % N_FLIP;
-    const twist = (i / N_FLIP) | 0;
-    return T.twist[twist * 18 + m] * N_FLIP + T.flip[flip * 18 + m];
-  });
-  T.sliceURFtoDLFParity = pruningTable(N_SLICE2 * N_URFtoDLF * N_PARITY, MOVES2, (i, m) => {
-    const parity = i % 2;
-    const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = ((i / 2 / N_SLICE2) | 0);
-    return (T.URFtoDLF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
-  });
-  T.sliceURtoDFParity = pruningTable(N_SLICE2 * N_URtoDF * N_PARITY, MOVES2, (i, m) => {
-    const parity = i % 2;
-    const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = ((i / 2 / N_SLICE2) | 0);
-    return (T.URtoDF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
-  });
-  buildGroup();
+  const qA = new Uint32Array(320000), qB = new Uint32Array(320000);
+  T.sliceTwist = pairPruning(N_TWIST, N_SLICE1, T.twist, T.slice, qA, qB);
+  T.sliceFlip = pairPruning(N_FLIP, N_SLICE1, T.flip, T.slice, qA, qB);
+  T.sliceURFtoDLFParity = phase2Pruning(T.URFtoDLF, qA, qB);
+  T.sliceURtoDFParity = phase2Pruning(T.URtoDF, qA, qB);
+  const flipSym = buildGroup();
+  T.twistFlip = twistFlipSymPruning(flipSym, qA, qB);
   buildExactPhase2();
   T.ready = true;
 }
